@@ -1,6 +1,10 @@
 # opencode-dcp
 
+[![npm version](https://img.shields.io/npm/v/opencode-dcp.svg)](https://www.npmjs.com/package/opencode-dcp) [![npm downloads](https://img.shields.io/npm/dm/opencode-dcp.svg)](https://www.npmjs.com/package/opencode-dcp) [![CI](https://github.com/arafays/opencode-dcp/actions/workflows/ci.yml/badge.svg)](https://github.com/arafays/opencode-dcp/actions/workflows/ci.yml) [![license](https://img.shields.io/npm/l/opencode-dcp.svg)](./LICENSE) [![node](https://img.shields.io/node/v/opencode-dcp.svg)](https://www.npmjs.com/package/opencode-dcp)
+
 Dynamic Context Pruning (DCP) for **OpenCode V2** — the official OpenCode release.
+
+Published on npm as [`opencode-dcp`](https://www.npmjs.com/package/opencode-dcp).
 
 Keeps the model's context window high-signal by letting the model compress closed
 sections of the conversation into dense technical summaries, pruning superseded
