@@ -18,7 +18,7 @@ import {
   ZERO_GAIN_MIN_TOKENS,
   ZERO_GAIN_STANDING_SUMMARY_FRACTION,
 } from "../lib/constants";
-import { CONTEXT_LIMIT_NUDGE, POST_PRUNE_ACK, PRUNE_RANGE } from "../lib/prompts";
+import { CONTEXT_LIMIT_NUDGE, PRUNE_RANGE } from "../lib/prompts";
 import { ZERO_GAIN_MIN_TOKENS as REEXPORTED } from "../lib/prune-tool";
 
 const BUDGET = 150_000;
@@ -74,17 +74,13 @@ test("prune guidance addresses observed session failures without encouraging gue
 });
 
 test("pressure copy never leads with a percentage of the pruning budget", () => {
-  for (const [label, text] of [
-    ["nudge", CONTEXT_LIMIT_NUDGE(500_000, BUDGET, WINDOW)],
-    ["ack", POST_PRUNE_ACK(500_000, BUDGET, WINDOW, "b1", true, 3)],
-  ] as const) {
-    assert.doesNotMatch(
-      text,
-      new RegExp(`\\d+% of the ${BUDGET.toLocaleString()}-token pruning budget`),
-      `${label} must not headline a percentage of the budget`,
-    );
-    assert.match(text, /model window/, `${label} must name the window`);
-  }
+  const text = CONTEXT_LIMIT_NUDGE(500_000, BUDGET, WINDOW);
+  assert.doesNotMatch(
+    text,
+    new RegExp(`\\d+% of the ${BUDGET.toLocaleString()}-token pruning budget`),
+    "nudge must not headline a percentage of the budget",
+  );
+  assert.match(text, /model window/, "nudge must name the window");
 });
 
 test("contextUsage never prints a bare over-100% window percentage", () => {

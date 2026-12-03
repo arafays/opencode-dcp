@@ -190,11 +190,9 @@ test("boundary tags stay aligned with post-compression messages", async () => {
   // Synthetic block carries b1; the surviving real messages are re-numbered as
   // a dense ascending run starting at m0001, because the alias table is a
   // per-dispatch projection of the visible transcript (u2=m0001, a3=m0002,
-  // t3=m0003). The trailing synthetic message is the post-prune ack reminder,
-  // injected after boundary tagging - so it deliberately carries no ID of its own.
+  // t3=m0003). No transient synthetic ack is appended at the tail.
   const dispatch2Tags = tagsOf(messages);
-  assert.deepEqual(dispatch2Tags.slice(0, 4), ["b1", "m0001", "", "m0003"]);
-  assert.equal(dispatch2Tags.at(-1), "");
+  assert.deepEqual(dispatch2Tags, ["b1", "m0001", "", "m0003"]);
 
   // No duplicate/conflicting IDs: each emitted mNNNN maps to a distinct key.
   const emitted = tagsOf(messages).filter((t) => t.startsWith("m"));
@@ -386,126 +384,34 @@ test("the dispatch after a prune acknowledges with fresh numbers instead of re-n
   );
   assert.ok(String(pruned.content).includes("b1"), String(pruned.content));
 
-  // Dispatch 2: the ack wins over the nudge, quotes the post-prune figure the
-  // tool just reported (the stale 150K must not reappear), and resolves the
-  // earlier reminder.
+  // Dispatch 2: the persisted prune tool result already reports post-prune
+  // occupancy, so the hook consumes the ack and suppresses any stale nudge
+  // WITHOUT appending a transient synthetic message that would break the prompt
+  // cache on dispatch 3.
   const second = bigFirstTurn();
   await run(hook, second);
-  const ack = remindersOf(second);
-  assert.match(ack, /Prune applied \(b1\)/);
-  assert.ok(!ack.includes("150,000"), ack);
-  assert.match(ack, /No further pruning needed/);
+  assert.equal(remindersOf(second), "");
 
-  // Dispatch 3: the ack is consumed and the estimate is still under budget,
-  // so nothing is injected. `markPruned` zeroed the pre-prune delta and dropped
-  // the baseline, so dispatch 2 re-seeded the tracker from its own (small)
-  // measurement - a current number recorded against the new epoch, which
-  // clears staleness rather than carrying the stale 150,000 forward.
+  // Dispatch 3: appending a new turn preserves the exact outbound prefix from
+  // dispatch 2 (no transient ack disappeared between dispatches), and the
+  // estimate stays under budget.
   assert.equal(deps.usage.isStale(SESSION), false);
   assert.ok(deps.usage.totalFor(SESSION) > 0);
   assert.ok(deps.usage.totalFor(SESSION) < 140_000);
-  const third = bigFirstTurn();
+  const third: WireMessage[] = [
+    ...bigFirstTurn(),
+    { id: "u3", role: "user", content: [{ type: "text", text: "continue" }] },
+  ];
   await run(hook, third);
   assert.equal(remindersOf(third), "");
+  assert.deepEqual(
+    third.slice(0, second.length),
+    second,
+    "dispatch 2 must remain an exact prefix of dispatch 3 so prompt cache hits",
+  );
 });
 
-// The live-verified bug this pins: the prune result derived its post-prune
-// figure from the provider tracker (pre-prune usage minus the saved delta),
-// but the next dispatch's ack re-measured only the wire transcript - which
-// carries neither the system prompt nor the tool definitions - and quoted a far
-// smaller number (19,749 in the result vs 3,052 in the ack for the same prune).
-// The ack must repeat the figure the model read one step earlier.
-test("the ack repeats the prune tool's post-prune estimate, not the transcript-only one", async () => {
-  const { store, mirror, deps, hook } = harness();
-
-  const tool = pruneToolDefinition({
-    store,
-    mirror,
-    logger: createLogger(false),
-    config: CONFIG,
-    getModelContextLimit: () => 200_000,
-    getUsageTokens: () => 150_000,
-    markPruned: (id) => deps.usage.markPruned(id),
-  });
-
-  await run(hook, bigToolFixture());
-  const pruned = await tool.execute(
-    {
-      topic: "Auth exploration",
-      content: [{ startId: "m0001", endId: "m0004", summary: "Explored auth." }],
-    },
-    { sessionID: SESSION },
-  );
-  const result = String(pruned.content);
-  const reported = result.match(/Context is now ~([\d,]+) tokens/)?.[1];
-  assert.ok(reported, result);
-
-  // Dispatch 2 re-scans the compressed transcript: its measurement is tiny,
-  // so before the fix the ack reported that instead of the tool's figure.
-  const second = bigToolFixture();
-  await run(hook, second);
-  const ack = remindersOf(second);
-  assert.match(ack, /Prune applied \(b1\)/);
-  assert.ok(
-    ack.includes(`~${reported} tokens`),
-    `ack must quote the prune result's ~${reported} tokens, got: ${ack}`,
-  );
-  // Never the pre-prune number, and never the transcript-only undercount.
-  assert.ok(!ack.includes("150,000"), ack);
-});
-
-// Plugin reloads and server restarts rebuild the `UsageTracker`, so its prune
-// epoch (and with it `isStale`) is gone while the persisted state still owes
-// the ack. Gating the `usageAfter` floor on staleness made the hydrated record
-// dead and let the ack fall back to the messages-only measurement.
-test("the ack after a restart still quotes the prune tool's post-prune estimate", async () => {
-  const { store, mirror, deps, hook } = harness();
-
-  const tool = pruneToolDefinition({
-    store,
-    mirror,
-    logger: createLogger(false),
-    config: CONFIG,
-    getModelContextLimit: () => 200_000,
-    getUsageTokens: () => 150_000,
-    markPruned: (id) => deps.usage.markPruned(id),
-  });
-
-  await run(hook, bigToolFixture());
-  const pruned = await tool.execute(
-    {
-      topic: "Auth exploration",
-      content: [{ startId: "m0001", endId: "m0004", summary: "Explored auth." }],
-    },
-    { sessionID: SESSION },
-  );
-  const reported = String(pruned.content).match(/Context is now ~([\d,]+) tokens/)?.[1];
-  assert.ok(reported, String(pruned.content));
-
-  // Restart: a fresh tracker has no epoch, so `isStale` reports false even
-  // though `pruneSeq > pruneAckSeq` still owes the ack.
-  deps.usage = new UsageTracker();
-  assert.equal(deps.usage.isStale(SESSION), false);
-  const runtime = store.peek(SESSION)!;
-  assert.ok(runtime.state.pruneSeq > runtime.state.pruneAckSeq);
-
-  const second = bigToolFixture();
-  await run(hook, second);
-  const ack = remindersOf(second);
-  assert.match(ack, /Prune applied \(b1\)/);
-  assert.ok(
-    ack.includes(`~${reported} tokens`),
-    `ack must quote the prune result's ~${reported} tokens after a restart, got: ${ack}`,
-  );
-  assert.ok(!ack.includes("150,000"), ack);
-});
-
-// The ack must forward `lastCompression.messagesCovered`: while over budget,
-// a pure re-summarize (0 new messages) gets the "do not repeat" wording, a
-// pass that covered messages keeps the standard "prune again only if ..."
-// wording. The fixture keeps one huge message OUTSIDE every pruned range so
-// the measured transcript stays over budget across all three dispatches.
-test("the ack forwards messagesCovered: a zero-message re-summarize must not repeat", async () => {
+test("post-prune dispatch stays an exact prefix of the next turn even while over budget", async () => {
   const { store, mirror, deps, hook } = harness();
 
   const bigFixture = (): WireMessage[] => [
@@ -537,8 +443,7 @@ test("the ack forwards messagesCovered: a zero-message re-summarize must not rep
     markPruned: (id) => deps.usage.markPruned(id),
   });
 
-  // Dispatch 1: ~145K measured >= the 140K budget, so the pressure reminder
-  // arms (refs: u1=m0001, a1=m0002, tool:c1=m0003, u2=m0004).
+  // Dispatch 1: ~145K measured >= the 140K budget, so the pressure reminder arms.
   const first = bigFixture();
   await run(hook, first);
   assert.match(remindersOf(first), /Context is ~[\d,]+ tokens/);
@@ -559,31 +464,25 @@ test("the ack forwards messagesCovered: a zero-message re-summarize must not rep
   );
   assert.ok(String(pruned.content).includes("b1"), String(pruned.content));
 
-  // Dispatch 2: still over budget (u1 intact). The ack covers a pass that
-  // DID cover messages, so the standard wording applies.
+  // Dispatch 2 (step N+1): still over budget, but no transient ack is appended
+  // and the nudge rate limit is re-seeded.
   const second = bigFixture();
   await run(hook, second);
-  const coveredAck = remindersOf(second);
-  assert.match(coveredAck, /Prune applied \(b1\)/);
-  assert.match(coveredAck, /Still above the pruning budget/);
-  assert.ok(!coveredAck.includes("covered no new messages"), coveredAck);
+  assert.equal(remindersOf(second), "");
 
-  // Re-summarize b1 with a substantially shorter summary (clears the
-  // zero-gain floor, covers 0 new messages).
-  const tightened = await tool.execute(
-    { topic: "Tighten", content: [{ startId: "b1", endId: "b1", summary: "tight one-liner about c1" }] },
-    { sessionID: SESSION },
-  );
-  assert.match(String(tightened.content), /^Re-summarized already-compressed content/);
-
-  // Dispatch 3: over budget still, but the LAST compression covered no new
-  // messages - the ack must say so and forbid repeating the pass.
-  const third = bigFixture();
+  // Dispatch 3 (step N+2): appending a follow-up turn keeps dispatch 2 as an
+  // exact byte-for-byte prefix so prompt caching hits on the very next step.
+  const third: WireMessage[] = [
+    ...bigFixture(),
+    { id: "a2", role: "assistant", content: [{ type: "text", text: "checking" }] },
+  ];
   await run(hook, third);
-  const zeroAck = remindersOf(third);
-  assert.match(zeroAck, /Prune applied \(b2\)/);
-  assert.match(zeroAck, /covered no new messages/);
-  assert.ok(!zeroAck.includes("Still above the pruning budget"), zeroAck);
+  assert.equal(remindersOf(third), "");
+  assert.deepEqual(
+    third.slice(0, second.length),
+    second,
+    "over-budget dispatch after prune must stay an exact prefix of the next step",
+  );
 });
 
 // -- boundary IDs are a per-dispatch projection -------------------------------

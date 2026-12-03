@@ -486,10 +486,12 @@ async function runPrune(deps: PruneDeps, input: unknown, context: PruneToolConte
   // naming the window first and the budget as a trailing threshold.
   const usageNote =
     postPruneUsage > 0 && budget > 0
-      ? ` Context is now ${contextUsage(postPruneUsage, window)}${budgetClause(postPruneUsage, budget)}. ${
+      ? ` Context is now ${contextUsage(postPruneUsage, window)}${budgetClause(postPruneUsage, budget)}. Earlier context reminder is resolved. ${
           postPruneUsage < budget
             ? "No further pruning needed - continue with the current task."
-            : "Prune again only if another meaningfully sized closed section has appeared outside the active compressed sections; otherwise continue working."
+            : totalNewMessages === 0
+              ? "Prune messages outside the active compressed sections if needed; otherwise continue working."
+              : "Prune again only if another meaningfully sized closed section has appeared outside the active compressed sections; otherwise continue working."
         }`
       : "";
 

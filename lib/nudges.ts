@@ -1,7 +1,7 @@
 import type { DcpOptions } from "./config";
 import { NUDGE_ANCHOR_CAP } from "./constants"
 import { resolveLimit } from "./config";
-import { CONTEXT_LIMIT_NUDGE, ITERATION_NUDGE, POST_PRUNE_ACK, PRUNE_REQUEST_PREFIX } from "./prompts"
+import { CONTEXT_LIMIT_NUDGE, ITERATION_NUDGE, PRUNE_REQUEST_PREFIX } from "./prompts"
 import type { WireMessage } from "./types"
 
 /**
@@ -16,21 +16,18 @@ import type { WireMessage } from "./types"
  * estimate crosses the configured budget, a reminder is appended to the
  * outbound transcript asking the model to run `prune`.
  *
- * Staleness: a provider delta recorded BEFORE the newest prune describes the
- * pre-prune prompt. `UsageTracker.markPruned` zeroes that estimate and drops
- * the baseline so it cannot be re-published (the usage event arriving after a
- * prune still carries the pre-prune step's totals), and `UsageTracker.isStale`
- * flags the window where no post-prune delta exists yet. While a prune still
- * owes its one-shot ack (`pruneSeq > pruneAckSeq` in persisted state, so the
- * gate survives a restart where the tracker's epoch does not), the hook quotes
- * the prune tool's own `usageAfter` record instead of maxing the stale number
- * back in, otherwise the model is re-nudged with the pre-prune percentage it
- * just acted on. The prune itself is answered once by `maybePruneAck`, which
- * resolves the earlier reminder and states whether another pass is warranted.
+ * Staleness & cache stability: a provider delta recorded BEFORE the newest
+ * prune describes the pre-prune prompt. `UsageTracker.markPruned` zeroes that
+ * estimate and drops the baseline so it cannot be re-published. The persisted
+ * `prune` tool result already reports the post-prune occupancy and next-step
+ * guidance, so on the first dispatch after a prune (`pruneSeq > pruneAckSeq`),
+ * `acknowledgePrune` consumes the sequence and re-seeds the rate-limit anchor
+ * without appending a transient synthetic message (which would otherwise
+ * disappear on the following step and cause a second full prompt-cache miss).
  *
- * Rate limiting: at most one active reminder (nudge or ack) per
- * `nudgeFrequency` transcript messages; anchors clear when a compression
- * completes and the ack immediately re-seeds them.
+ * Rate limiting: at most one active reminder per `nudgeFrequency` transcript
+ * messages; anchors clear when a compression completes and `acknowledgePrune`
+ * immediately re-seeds them on the next dispatch.
  */
 
 export interface UsageInfo {
@@ -176,43 +173,22 @@ export function maybeContextNudge(input: {
 }
 
 /**
- * One-shot reply to a completed prune, returned on the first dispatch after
- * it and undefined everywhere else (the ack sequence is consumed on sight,
- * whether or not a reminder is rendered).
+ * Consumes a completed prune's pending acknowledgement on the first dispatch
+ * after it, returning `true` on that dispatch and `false` everywhere else.
  *
- * It resolves the pressure reminder the model just acted on - whose
- * percentage predates the prune - with a number measured on THIS dispatch,
- * and states whether another pass is warranted. It also re-seeds the
- * rate-limit anchor, so a fresh nudge cannot fire on the very next dispatch
- * with the pre-prune estimate.
+ * The persisted `prune` tool result already reports post-prune occupancy and
+ * next-step guidance, so this hook suppresses any stale context nudge and
+ * re-seeds the rate-limit anchor without appending a transient synthetic
+ * message that would disappear on the next step and invalidate the prompt cache.
  */
-export function maybePruneAck(input: {
-  state: { pruneSeq: number; pruneAckSeq: number; nudgeAnchors: number[] }
-  config: DcpOptions
-  usageTokens: number
-  modelContextLimit: number
-  messageCount: number
-  blockRef?: string
-  /** Messages the last compression covered; 0 means a pure re-summarize. */
-  messagesCovered?: number
-}): string | undefined {
-  const { state, config } = input
-  if (state.pruneSeq <= state.pruneAckSeq) return undefined
-  // Consume first: whatever happens next (restart, an unusual budget) the ack
-  // cannot repeat for the same prune.
+export function acknowledgePrune(
+  state: { pruneSeq: number; pruneAckSeq: number; nudgeAnchors: number[] },
+  messageCount: number,
+): boolean {
+  if (state.pruneSeq <= state.pruneAckSeq) return false
   state.pruneAckSeq = state.pruneSeq
-  pushAnchor(state, input.messageCount)
-
-  const budget = resolveLimit(config.maxContextLimit, input.modelContextLimit)
-  if (budget <= 0) return undefined
-  return POST_PRUNE_ACK(
-    input.usageTokens,
-    budget,
-    input.modelContextLimit,
-    input.blockRef,
-    input.usageTokens >= budget,
-    input.messagesCovered,
-  )
+  pushAnchor(state, messageCount)
+  return true
 }
 
 /** Iteration nudge: many assistant-only messages since the last user turn. */

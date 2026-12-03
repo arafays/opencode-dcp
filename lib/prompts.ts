@@ -65,31 +65,6 @@ An active compressed section (bN) qualifies only when its whole content is dead 
 When only one candidate exists, prune it; when in doubt between two, prune the older one. Batch every qualifier into a single \`prune\` call - one entry per range, 3-5 word topic, summary keeping decisions/paths/findings/constraints and dropping back-and-forth noise. If nothing qualifies, continue working: no fragments, no further analysis.
 </dcp-system-reminder>`
 
-/**
- * One-shot acknowledgement for the first dispatch after a successful prune:
- * resolves the previous pressure reminder (whose number predates the prune)
- * and says whether another pass is warranted, so the model is not pushed into
- * pruning again on a number it already acted on. Same window-first spelling as
- * the nudge - the two share `contextUsage`/`budgetClause`, so the
- * acknowledgement can never restate the occupancy in a different notation
- * from the reminder it resolves.
- */
-export const POST_PRUNE_ACK = (
-  usageTokens: number,
-  budget: number,
-  window: number,
-  blockRef: string | undefined,
-  stillOverBudget: boolean,
-  messagesCovered: number | undefined,
-) => `<dcp-system-reminder>
-Prune applied${blockRef ? ` (${blockRef})` : ""}: the earlier context reminder is resolved - that number predates the prune, and this dispatch re-measures ${contextUsage(usageTokens, window)}${budgetClause(usageTokens, budget)}.
-${stillOverBudget
-    ? messagesCovered === 0
-      ? "That pass covered no new messages - it only re-summarized an already-compressed section, so it must not be repeated: prune messages outside the active compressed sections."
-      : "Still above the pruning budget: prune again only if another meaningfully sized closed section has appeared outside the active compressed sections; otherwise continue working."
-    : "No further pruning needed - continue with the current task."}
-</dcp-system-reminder>`
-
 export const ITERATION_NUDGE = (messages: number) => `<dcp-system-reminder>
 ${messages} messages since the last user turn. If any completed work is no longer relevant to the current task, \`prune\` it.
 </dcp-system-reminder>`
