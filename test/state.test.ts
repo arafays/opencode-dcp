@@ -233,8 +233,8 @@ async function runPump(events: Array<Record<string, unknown>>, deps: PumpHarness
 }
 
 test("every session-lifecycle event the pump handles drops all DCP state", async () => {
-  // These six names are the pump's reset set. Each is a verbatim member of the
-  // generated server event union (packages/client/src/promise/generated/
+  // These five names are the pump's full-reset set. Each is a verbatim member
+  // of the generated server event union (packages/client/src/promise/generated/
   // types.ts); if a future bump renames one it simply stops arriving and the
   // pump would silently stop resetting, so the set is pinned here instead of
   // staying implicit in a switch statement.
@@ -242,7 +242,6 @@ test("every session-lifecycle event the pump handles drops all DCP state", async
     "session.compaction.started",
     "session.compaction.ended",
     "session.compaction.failed",
-    "session.revert.committed",
     "session.forked",
     "session.deleted",
   ]) {
@@ -252,6 +251,28 @@ test("every session-lifecycle event the pump handles drops all DCP state", async
     await runPump([{ type, data: { sessionID: PUMP_SESSION } }], deps);
     assert.equal(pumpStateSurvived(deps), false, `${type} must reset DCP state`);
   }
+});
+
+test("session.revert.committed marks state for reconciliation without wiping blocks", async () => {
+  const deps = pumpHarness();
+  await seedPumpState(deps);
+  const stored = `${PRUNE_REQUEST_PREFIX} Focus: x`;
+  armManualPruneReminder(PUMP_SESSION, "<dcp-system-reminder>manual</dcp-system-reminder>", stored);
+
+  await runPump([{ type: "session.revert.committed", data: { sessionID: PUMP_SESSION } }], deps);
+
+  assert.notEqual(deps.store.peek(PUMP_SESSION), undefined, "store runtime is preserved for reconciliation");
+  assert.equal(deps.store.consumeReverted(PUMP_SESSION), true, "session is marked for revert reconciliation");
+  assert.equal(deps.store.consumeReverted(PUMP_SESSION), false, "revert mark is consumed once");
+  assert.equal(deps.mirror.get(PUMP_SESSION), undefined, "mirror is dropped on revert");
+  assert.equal(deps.usage.totalFor(PUMP_SESSION), 0, "usage tracker is reset on revert");
+  assert.equal(
+    takeManualPruneReminder(PUMP_SESSION, [
+      { id: "u1", role: "user", content: [{ type: "text", text: stored }] },
+    ]),
+    undefined,
+    "armed manual-prune reminder is cleared on revert",
+  );
 });
 
 test("session.usage.updated feeds the tracker without resetting state", async () => {

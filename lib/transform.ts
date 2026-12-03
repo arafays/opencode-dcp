@@ -19,7 +19,7 @@ import { PRUNE_TOOL_NAME } from "./prune-tool";
 import { formatBlockRef, type RefRegistry } from "./refs";
 import type { TranscriptMirror } from "./transcript/mirror";
 import { scanTranscript } from "./transcript/scan";
-import { activeBlocks, type StateStore } from "./state/store";
+import { activeBlocks, reconcileRevertedState, type StateStore } from "./state/store";
 import type { SessionState } from "./state/types";
 import {
   buildStatsSnapshot,
@@ -135,6 +135,26 @@ export function createContextHook(deps: TransformDeps) {
       // today's scan keys before any covered-set is built (masking, ref skip,
       // boundary resolution all read block.coveredKeys).
       normalizeLegacyBlockKeys(runtime.state, index.keys, index.messages);
+
+      // After a committed revert, keep blocks whose covered keys all survived
+      // and deactivate only blocks/tools invalidated by the truncation.
+      if (deps.store.consumeReverted(sessionId)) {
+        const survivingKeys = new Set(index.keys);
+        const survivingToolIds = new Set(index.tools.keys());
+        const reconciled = reconcileRevertedState(
+          runtime.state,
+          runtime.refs,
+          survivingKeys,
+          survivingToolIds,
+        );
+        await deps.store.persist(sessionId);
+        deps.logger.debug("reconciled DCP state after revert", {
+          sessionId,
+          removedBlocks: reconciled.removedBlocks,
+          removedPrunedTools: reconciled.removedPrunedTools,
+          activeBlocks: activeBlocks(runtime.state).length,
+        });
+      }
 
       const charsBefore = measureMessagesChars(messages);
 
