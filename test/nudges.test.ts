@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { resolveLimit, resolveOptions } from "../lib/config";
-import { UsageTracker, maybeContextNudge, maybeIterationNudge, maybePruneAck, usageTotal } from "../lib/nudges";
+import { UsageTracker, acknowledgePrune, maybeContextNudge, maybeIterationNudge, usageTotal } from "../lib/nudges";
 import { CONTEXT_LIMIT_NUDGE } from "../lib/prompts";
 
 const CONFIG = resolveOptions(undefined, () => {});
@@ -205,85 +205,29 @@ test("UsageTracker flags estimates recorded before a prune as stale", () => {
   assert.equal(tracker.isStale("s1"), false);
 });
 
-test("post-prune ack fires once, resolves the old reminder, and re-seeds the rate limit", () => {
+test("acknowledgePrune consumes pruneSeq once and re-seeds the rate limit", () => {
   const state = { nudgeAnchors: [] as number[], pruneSeq: 0, pruneAckSeq: 0 };
-  const dispatch = (messageCount: number, usageTokens: number, blockRef?: string) =>
-    maybePruneAck({
-      state,
-      config: CONFIG,
-      usageTokens,
-      modelContextLimit: 200_000,
-      messageCount,
-      blockRef,
-    });
 
   // Nothing pruned yet.
-  assert.equal(dispatch(12, 60_000), undefined);
+  assert.equal(acknowledgePrune(state, 12), false);
+  assert.deepEqual(state.nudgeAnchors, []);
 
-  // applyCompression bumped pruneSeq: the next dispatch answers it once.
+  // applyCompression bumped pruneSeq: the next dispatch consumes it once.
   state.pruneSeq = 1;
-  const ack = dispatch(12, 60_000, "b7");
-  assert.match(ack ?? "", /Prune applied \(b7\)/);
-  assert.match(
-    ack ?? "",
-    /60,000 tokens: 30% of the 200,000-token model window\. The 140,000-token pruning budget is not reached/,
-  );
-  assert.match(ack ?? "", /No further pruning needed/);
-  assert.ok(!ack?.includes("call `prune` on it"), "ack must not re-request a prune");
+  assert.equal(acknowledgePrune(state, 12), true);
   assert.equal(state.pruneAckSeq, 1);
-  // The ack is itself the rate-limit anchor: no nudge can fire immediately after.
+  // Consuming the ack re-seeds the rate-limit anchor so no nudge fires immediately.
   assert.deepEqual(state.nudgeAnchors, [12]);
 
-  // Second dispatch: already acknowledged, nothing more to say.
-  assert.equal(dispatch(13, 61_000), undefined);
+  // Second dispatch: already acknowledged.
+  assert.equal(acknowledgePrune(state, 13), false);
   assert.deepEqual(state.nudgeAnchors, [12]);
 
-  // Still above budget after the prune: the ack says so instead of promising quiet.
+  // Another prune arms it again.
   state.pruneSeq = 2;
-  const over = dispatch(14, 160_000);
-  assert.match(
-    over ?? "",
-    /160,000 tokens: 80% of the 200,000-token model window and above the 140,000-token pruning budget/,
-  );
-  assert.match(over ?? "", /Still above the pruning budget/);
+  assert.equal(acknowledgePrune(state, 14), true);
+  assert.equal(state.pruneAckSeq, 2);
   assert.deepEqual(state.nudgeAnchors, [12, 14]);
-});
-
-test("post-prune ack calls out a zero-message re-summarize while over budget", () => {
-  const state = { nudgeAnchors: [] as number[], pruneSeq: 1, pruneAckSeq: 0 };
-  const dispatch = (usageTokens: number, messagesCovered?: number) =>
-    maybePruneAck({
-      state,
-      config: CONFIG,
-      usageTokens,
-      modelContextLimit: 200_000,
-      messageCount: 20,
-      blockRef: "b3",
-      messagesCovered,
-    });
-
-  // Over budget + a pure re-summarize (messagesCovered 0): the ack forbids
-  // repeating the pass and points at content outside the compressed sections.
-  const zero = dispatch(160_000, 0);
-  assert.match(zero ?? "", /Prune applied \(b3\)/);
-  assert.match(zero ?? "", /covered no new messages/);
-  assert.ok(!zero?.includes("Still above the pruning budget"), zero);
-
-  // Over budget + messages actually covered: the standard wording.
-  state.pruneSeq = 2;
-  const covered = dispatch(160_000, 4);
-  assert.match(covered ?? "", /Still above the pruning budget/);
-
-  // Over budget + the field absent (older callers): same standard wording -
-  // only an explicit 0 is a re-summarize.
-  state.pruneSeq = 3;
-  const absent = dispatch(160_000);
-  assert.match(absent ?? "", /Still above the pruning budget/);
-
-  // Under budget: unchanged regardless of messagesCovered.
-  state.pruneSeq = 4;
-  const under = dispatch(60_000, 0);
-  assert.match(under ?? "", /No further pruning needed/);
 });
 
 // -- pressure copy: window-first, no panic-inducing percentages ---------------
@@ -307,11 +251,11 @@ const leadingClause = (text: string) =>
 /** The measurement clause with the nudge's own call to action stripped. */
 const measurement = (text: string) => leadingClause(text).replace(/ - prune now\.$/, ".");
 
-test("nudge and ack lead with the model window, never a budget percentage", () => {
+test("nudge leads with the model window, never a budget percentage", () => {
   // Absolute 150,000 budget against the real 1,048,576 window - the exact
   // configuration that produced "999% of the pruning budget" in production.
   const config = resolveOptions({ maxContextLimit: 150_000 }, () => {});
-  const state = { nudgeAnchors: [] as number[], pruneSeq: 0, pruneAckSeq: 0 };
+  const state = { nudgeAnchors: [] as number[] };
   const usageTokens = 780_000; // 74% of the window, 5x the budget.
   const window = 1_048_576;
 
@@ -324,45 +268,24 @@ test("nudge and ack lead with the model window, never a budget percentage", () =
   });
   assert.ok(nudge, "780k is well over the 150k budget, so the nudge must arm");
 
-  state.pruneSeq = 1;
-  const ack = maybePruneAck({
-    state,
-    config,
-    usageTokens,
-    modelContextLimit: window,
-    messageCount: 2,
-  });
-  assert.ok(ack, "a completed prune must be acknowledged once");
-
-  for (const [label, text] of [
-    ["nudge", nudge],
-    ["ack", ack],
-  ] as const) {
-    // The LEADING measurement names the window, not the budget: 780k/1,048,576
-    // = 74%, and the 150k budget is a secondary plain threshold. The old copy
-    // led with "520% of the 150,000-token pruning budget" here.
-    assert.match(
-      text,
-      /~780,000 tokens: 74% of the 1,048,576-token model window and above the 150,000-token pruning budget/,
-      label,
-    );
-    assert.ok(
-      text.indexOf("model window") < text.indexOf("pruning budget"),
-      `${label} must name the window before the budget: ${text}`,
-    );
-    // No budget percentage anywhere: not even parenthetically.
-    assert.ok(
-      !/\d+% of the [\d,]+-token pruning budget/.test(text),
-      `${label} must not print a percentage of the budget: ${text}`,
-    );
-    // The window share is the real ratio - never a 999% / 168% style figure.
-    assert.deepEqual(windowPercents(text), [74], label);
-  }
-
-  // Both messages use the SAME number format for the same inputs. (The nudge
-  // appends its own call to action; the ack resolves the reminder and states
-  // whether another pass is warranted - the NUMBERS must be identical.)
-  assert.equal(measurement(nudge), measurement(ack));
+  // The LEADING measurement names the window, not the budget: 780k/1,048,576
+  // = 74%, and the 150k budget is a secondary plain threshold. The old copy
+  // led with "520% of the 150,000-token pruning budget" here.
+  assert.match(
+    nudge,
+    /~780,000 tokens: 74% of the 1,048,576-token model window and above the 150,000-token pruning budget/,
+  );
+  assert.ok(
+    nudge.indexOf("model window") < nudge.indexOf("pruning budget"),
+    `nudge must name the window before the budget: ${nudge}`,
+  );
+  // No budget percentage anywhere: not even parenthetically.
+  assert.ok(
+    !/\d+% of the [\d,]+-token pruning budget/.test(nudge),
+    `nudge must not print a percentage of the budget: ${nudge}`,
+  );
+  // The window share is the real ratio - never a 999% / 168% style figure.
+  assert.deepEqual(windowPercents(nudge), [74]);
   assert.equal(
     measurement(nudge),
     "~780,000 tokens: 74% of the 1,048,576-token model window and above the 150,000-token pruning budget.",
@@ -370,7 +293,7 @@ test("nudge and ack lead with the model window, never a budget percentage", () =
 });
 
 test("a measurement above the window says the window is exceeded, not 168%", () => {
-  const state = { nudgeAnchors: [] as number[], pruneSeq: 0, pruneAckSeq: 0 };
+  const state = { nudgeAnchors: [] as number[] };
   // The real transcript case: 1,498,500 tokens against a 1,048,576 window,
   // which the old copy rendered as "999% of the 150,000-token pruning budget
   // (~166% of the 1,048,576-token model window)".
@@ -386,43 +309,23 @@ test("a measurement above the window says the window is exceeded, not 168%", () 
     messageCount: 1,
   });
   assert.ok(nudge);
-  state.pruneSeq = 1;
-  const ack = maybePruneAck({
-    state,
-    config,
-    usageTokens,
-    modelContextLimit: window,
-    messageCount: 2,
-  });
-  assert.ok(ack);
 
-  for (const [label, text] of [
-    ["nudge", nudge],
-    ["ack", ack],
-  ] as const) {
-    assert.match(
-      text,
-      /~1,498,500 tokens: this is over the 1,048,576-token model window/,
-      label,
-    );
-    // No percentage of the window is emitted at all once the ratio exceeds
-    // 100%: "142% of the model window" is exactly the unreadable figure to
-    // avoid, and the model quoted it back as an emergency.
-    assert.deepEqual(windowPercents(text), [], label);
-    assert.ok(
-      !/\b1[0-9]{2}%/.test(text),
-      `${label} must not print an over-100% window ratio: ${text}`,
-    );
-    // The over-estimate is labelled as one, so the model trusts the number
-    // instead of concluding the measurements are inconsistent.
-    assert.match(text, /\(an over-estimate - the window is full\)/, label);
-    // The budget is still named as a plain threshold (never a percentage), and
-    // the ask is unchanged: the nudge orders the prune, the ack states whether
-    // another pass is warranted.
-    assert.match(text, /and above the 150,000-token pruning budget\b/, label);
-  }
+  assert.match(
+    nudge,
+    /~1,498,500 tokens: this is over the 1,048,576-token model window/,
+  );
+  // No percentage of the window is emitted at all once the ratio exceeds
+  // 100%: "142% of the model window" is exactly the unreadable figure to
+  // avoid, and the model quoted it back as an emergency.
+  assert.deepEqual(windowPercents(nudge), []);
+  assert.ok(
+    !/\b1[0-9]{2}%/.test(nudge),
+    `nudge must not print an over-100% window ratio: ${nudge}`,
+  );
+  // The over-estimate is labelled as one, so the model trusts the number
+  // instead of concluding the measurements are inconsistent.
+  assert.match(nudge, /\(an over-estimate - the window is full\)/);
   assert.match(nudge, /and above the 150,000-token pruning budget - prune now\./);
-  assert.match(ack, /Still above the pruning budget/);
 
   // Just past the window (rounds to 100%) still reads as exceeded, not 100%.
   const justOver = maybeContextNudge({
@@ -444,42 +347,6 @@ test("a measurement above the window says the window is exceeded, not 168%", () 
     messageCount: 1,
   });
   assert.match(atWindow ?? "", /100,000 tokens: 100% of the 100,000-token model window/);
-});
-
-test("the budget is named as a plain threshold in both directions", () => {
-  const window = 200_000; // 70% budget = 140,000.
-
-  // Under budget: the ack says the budget is not reached - never "43% of the
-  // 140,000-token pruning budget" followed by a prune request.
-  const state = { nudgeAnchors: [] as number[], pruneSeq: 1, pruneAckSeq: 0 };
-  const under = maybePruneAck({
-    state,
-    config: CONFIG,
-    usageTokens: 60_000,
-    modelContextLimit: window,
-    messageCount: 5,
-  });
-  assert.match(
-    under ?? "",
-    /~60,000 tokens: 30% of the 200,000-token model window\. The 140,000-token pruning budget is not reached\./,
-  );
-  assert.match(under ?? "", /No further pruning needed/);
-
-  // Over budget: both denominators stated plainly, window first.
-  state.pruneSeq = 2;
-  const over = maybePruneAck({
-    state,
-    config: CONFIG,
-    usageTokens: 140_000,
-    modelContextLimit: window,
-    messageCount: 6,
-    messagesCovered: 3,
-  });
-  assert.match(
-    over ?? "",
-    /~140,000 tokens: 70% of the 200,000-token model window and above the 140,000-token pruning budget/,
-  );
-  assert.match(over ?? "", /Still above the pruning budget/);
 });
 
 test("the nudge's own verdict never contradicts its budget clause", () => {
