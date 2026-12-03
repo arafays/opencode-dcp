@@ -9,7 +9,7 @@ import type { TranscriptMirror } from "./transcript/mirror"
  * - `session.usage.updated`  -> per-session context usage (drives nudges)
  * - `session.compaction.started|ended` -> native compaction rewrites history
  * - `session.compaction.failed`  -> started already reset; history unchanged
- * - `session.revert.committed` -> history truncated: reset DCP
+ * - `session.revert.committed` -> history truncated: mark session for block reconciliation
  * - `session.forked`          -> new session id, parent's blocks do not apply
  * - `session.deleted`        -> drop all session state
  *
@@ -78,10 +78,21 @@ export function startEventPump(input: {
               })
               break
             }
+            case "session.revert.committed": {
+              if (!sessionId) break
+              store.markReverted(sessionId)
+              mirror.drop(sessionId)
+              usage.reset(sessionId)
+              disarmManualPruneReminder(sessionId)
+              logger.debug("session revert committed; DCP state marked for reconciliation", {
+                sessionId,
+                reason: event.type,
+              })
+              break
+            }
             case "session.compaction.started":
             case "session.compaction.ended":
             case "session.compaction.failed":
-            case "session.revert.committed":
             case "session.forked":
             case "session.deleted": {
               if (!sessionId) break

@@ -22,6 +22,7 @@ export type JsonStorage = {
 export class StateStore {
   private readonly memory = new Map<string, SessionRuntime>()
   private readonly pending = new Map<string, Promise<SessionRuntime>>()
+  private readonly reverted = new Set<string>()
 
   constructor(private readonly storage: JsonStorage | undefined) {}
 
@@ -73,8 +74,23 @@ export class StateStore {
     }
   }
 
-  /** Drops all DCP edits for a session (compaction / revert / deletion). */
+  /**
+   * Marks a session as having committed a revert so the next context dispatch
+   * reconciles compression blocks and pruned tool entries against surviving
+   * history instead of discarding unaffected prior prunes.
+   */
+  markReverted(sessionId: string): void {
+    this.reverted.add(sessionId)
+  }
+
+  /** Consumes and returns whether this session has a pending revert reconcile. */
+  consumeReverted(sessionId: string): boolean {
+    return this.reverted.delete(sessionId)
+  }
+
+  /** Drops all DCP edits for a session (compaction / fork / deletion). */
   reset(sessionId: string): void {
+    this.reverted.delete(sessionId)
     this.memory.delete(sessionId)
     void this.storage?.remove(`session/${sessionId}`)?.catch(() => {})
   }
@@ -181,4 +197,62 @@ export function activeBlocks(state: SessionState): CompressionBlock[] {
   return state.activeBlockIds
     .map((id) => state.blocks[String(id)])
     .filter((block): block is CompressionBlock => block !== undefined && block.active)
+}
+
+export interface RevertReconcileResult {
+  removedBlocks: number
+  removedPrunedTools: number
+}
+
+/**
+ * Reconciles persisted DCP state against the surviving transcript after a
+ * `session.revert.committed` event.
+ *
+ * A compression block survives iff all of its `coveredKeys` still exist in the
+ * post-revert transcript. Blocks partially or wholly removed by the revert are
+ * deactivated so summaries never describe reverted work. Surviving blocks whose
+ * successor `anchorKey` was reverted are re-anchored to `TAIL_ANCHOR` so
+ * `compressionAnchorIndex` places them immediately after their last covered key.
+ */
+export function reconcileRevertedState(
+  state: SessionState,
+  refs: RefRegistry,
+  survivingKeys: ReadonlySet<string>,
+  survivingToolIds: ReadonlySet<string>,
+): RevertReconcileResult {
+  let removedBlocks = 0
+  const survivingBlockIds: number[] = []
+
+  for (const id of state.activeBlockIds) {
+    const block = state.blocks[String(id)]
+    if (!block || !block.active) continue
+    const intact =
+      block.coveredKeys.length > 0 && block.coveredKeys.every((key) => survivingKeys.has(key))
+    if (!intact) {
+      block.active = false
+      removedBlocks += 1
+      continue
+    }
+    if (block.anchorKey !== TAIL_ANCHOR && !survivingKeys.has(block.anchorKey)) {
+      block.anchorKey = TAIL_ANCHOR
+    }
+    survivingBlockIds.push(id)
+  }
+  state.activeBlockIds = survivingBlockIds
+
+  let removedPrunedTools = 0
+  for (const callId of Object.keys(state.prunedTools)) {
+    if (!survivingToolIds.has(callId)) {
+      delete state.prunedTools[callId]
+      removedPrunedTools += 1
+    }
+  }
+
+  const droppedRefs = [...refs.byKey.keys()].filter((key) => !survivingKeys.has(key))
+  if (droppedRefs.length > 0) refs.release(droppedRefs)
+
+  state.nudgeAnchors = []
+  state.pruneAckSeq = state.pruneSeq
+
+  return { removedBlocks, removedPrunedTools }
 }
